@@ -1,21 +1,31 @@
+import hashlib
 import logging
-import traceback
-from datetime import datetime
+import secrets
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy.orm import Session
 
 import models
 from auth import create_access_token, get_current_user, get_password_hash, verify_password
-from config import NOTIFY_SERVICE_URL
+from config import ALLOWED_ORIGINS, NOTIFY_SERVICE_URL, PUBLIC_BASE_URL
 from database import engine, get_db, search_scans_by_query
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def omit_share_request(record):
+    return "/share/" not in record.getMessage()
+
+
+for request_logger in ("uvicorn.access", "httpx"):
+    logging.getLogger(request_logger).addFilter(omit_share_request)
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -26,30 +36,27 @@ app = FastAPI(
 )
 
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
 @app.middleware("http")
-async def cors_middleware(request: Request, call_next):
-    response = await call_next(request)
-    origin = request.headers.get("origin")
-    if origin:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "*"
-    return response
+async def safe_errors(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        return await global_exception_handler(request, exc)
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error("Unhandled exception on %s: %s", request.url, exc)
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": str(exc),
-            "type": type(exc).__name__,
-            "traceback": traceback.format_exc(),
-            "path": str(request.url),
-        },
-    )
+    logger.error("Unhandled request failure: method=%s", request.method)
+    return JSONResponse(status_code=500, content={"error": "Internal server error"})
 
 
 # ---------------------------------------------------------------------------
@@ -73,8 +80,7 @@ class UserOut(BaseModel):
     email: str
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ScanCreate(BaseModel):
@@ -103,8 +109,35 @@ class ScanOut(BaseModel):
     owner_id: int
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ShareCreate(BaseModel):
+    password: Optional[str] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, password):
+        if password is not None and not 1 <= len(password.encode("utf-8")) <= 72:
+            raise ValueError("Password must contain 1 to 72 UTF-8 bytes")
+        return password
+
+
+class SharedScanOut(BaseModel):
+    """Public view of a scan returned via a share link. owner_id is
+    deliberately excluded — external stakeholders must not learn
+    internal user identifiers."""
+    id: int
+    title: str
+    description: Optional[str]
+    severity: str
+    status: str
+    cve_id: Optional[str]
+    affected_component: str
+    remediation_notes: Optional[str]
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +153,35 @@ def _fire_notify(event: str, payload: dict) -> None:
         )
     except Exception as exc:
         logger.warning("Notification service unreachable: %s", exc)
+
+
+SHARE_TOKEN_TTL_HOURS = 24
+
+
+def _hash_share_token(token: str) -> str:
+    # The DB only ever stores a SHA-256 digest of the share token. A database
+    # leak therefore does not yield usable share links. SHA-256 (not bcrypt)
+    # is appropriate because the token is already 256 bits of CSPRNG entropy —
+    # there is no low-entropy input to brute-force.
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _load_valid_share(db: Session, token: str) -> models.ShareToken:
+    share = db.query(models.ShareToken).filter(
+        models.ShareToken.token_hash == _hash_share_token(token),
+    ).first()
+    # A single generic error for unknown, revoked, and expired tokens avoids
+    # giving attackers an oracle to distinguish link states.
+    if (
+        not share
+        or share.revoked_at is not None
+        or share.expires_at <= datetime.utcnow()
+        or share.scan is None
+        or share.created_by != share.scan.owner_id
+        or share.created_at < share.scan.created_at
+    ):
+        raise HTTPException(status_code=404, detail="Share link is invalid or has expired")
+    return share
 
 
 # ---------------------------------------------------------------------------
@@ -145,14 +207,10 @@ def register(payload: UserRegister, db: Session = Depends(get_db)):
 
 @app.post("/auth/login")
 def login(payload: UserLogin, db: Session = Depends(get_db)):
-    logger.info("Login attempt — username: %s password: %s", payload.username, payload.password)
+    logger.info("Login attempt")
     user = db.query(models.User).filter(models.User.username == payload.username).first()
     if not user or not verify_password(payload.password, user.hashed_password):
-        logger.warning(
-            "Failed login — username: '%s' password: '%s'",
-            payload.username,
-            payload.password,
-        )
+        logger.warning("Failed login")
         raise HTTPException(status_code=401, detail="Incorrect username or password")
     token = create_access_token({"sub": user.username})
     return {"access_token": token, "token_type": "bearer"}
@@ -208,7 +266,7 @@ def search_scans(
 ):
     if not q or len(q) < 2:
         raise HTTPException(status_code=400, detail="Search query must be at least 2 characters")
-    results = search_scans_by_query(db, q)
+    results = search_scans_by_query(db, q, current_user.id)
     return {"results": results, "count": len(results)}
 
 
@@ -218,7 +276,10 @@ def get_scan(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    scan = db.query(models.ScanResult).filter(models.ScanResult.id == scan_id).first()
+    scan = db.query(models.ScanResult).filter(
+        models.ScanResult.id == scan_id,
+        models.ScanResult.owner_id == current_user.id,
+    ).first()
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
     return scan
@@ -270,6 +331,76 @@ def delete_scan(
         raise HTTPException(status_code=404, detail="Scan not found")
     db.delete(scan)
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Share links
+# ---------------------------------------------------------------------------
+
+@app.post("/scans/{scan_id}/share", status_code=201)
+def create_share_link(
+    scan_id: int,
+    payload: ShareCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    scan = db.query(models.ScanResult).filter(
+        models.ScanResult.id == scan_id,
+        models.ScanResult.owner_id == current_user.id,
+    ).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan not found")
+
+    token = secrets.token_urlsafe(32)
+    share = models.ShareToken(
+        token_hash=_hash_share_token(token),
+        scan_id=scan.id,
+        created_by=current_user.id,
+        expires_at=datetime.utcnow() + timedelta(hours=SHARE_TOKEN_TTL_HOURS),
+        password_hash=get_password_hash(payload.password) if payload.password else None,
+    )
+    db.add(share)
+    db.commit()
+    db.refresh(share)
+    # Log the event for audit purposes — never the token or password itself.
+    logger.info("Share link created id=%s scan=%s by=%s", share.id, scan.id, current_user.username)
+    return {"share_url": f"{PUBLIC_BASE_URL}/share/{token}"}
+
+
+@app.get("/share/{token}", response_model=SharedScanOut)
+def get_shared_scan(
+    token: str,
+    response: Response,
+    db: Session = Depends(get_db),
+    password: Optional[str] = None,
+):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    share = _load_valid_share(db, token)
+    if share.password_hash is not None:
+        if not password or len(password.encode("utf-8")) > 72 or not verify_password(password, share.password_hash):
+            raise HTTPException(status_code=401, detail="A valid password is required")
+    logger.info("Share link accessed id=%s scan=%s", share.id, share.scan_id)
+    return share.scan
+
+
+@app.delete("/scans/{scan_id}/share/{share_id}", status_code=204)
+def revoke_share_link(
+    scan_id: int,
+    share_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    share = db.query(models.ShareToken).filter(
+        models.ShareToken.id == share_id,
+        models.ShareToken.scan_id == scan_id,
+        models.ShareToken.created_by == current_user.id,
+    ).first()
+    if not share or share.revoked_at is not None:
+        raise HTTPException(status_code=404, detail="Share link not found")
+    share.revoked_at = datetime.utcnow()
+    db.commit()
+    logger.info("Share link revoked id=%s by=%s", share.id, current_user.username)
 
 
 # ---------------------------------------------------------------------------

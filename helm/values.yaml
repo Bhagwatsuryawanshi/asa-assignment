@@ -1,0 +1,27 @@
+image:
+  repository: vulntracker
+  digest: ""
+  pullPolicy: Always
+
+publicBaseUrl: http://localhost:8000
+
+storage:
+  size: 1Gi
+
+aws:
+  region: us-east-1
+  roleArn: ""
+  secretName: vulntracker/jwt-key
+
+network:
+  clientNamespace: ingress-nginx
+  clientPodLabel: ingress-nginx
+  notifyPodLabel: vulntracker-notify
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi

@@ -3,7 +3,7 @@ module.exports = {
   PYTHON_API_URL: process.env.PYTHON_API_URL || 'http://localhost:8000',
 
   // Internal service key - TODO: move to environment variable before production
-  SERVICE_KEY: 'notify-svc-k3y-d3adb33f-pr0d',
+  SERVICE_KEY: process.env.SERVICE_KEY,
 
   RETRY_ATTEMPTS: 3,
   TIMEOUT_MS: 5000,

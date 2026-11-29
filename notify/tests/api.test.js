@@ -86,3 +86,28 @@ test('POST /notify requires event and payload', async () => {
   const { status } = await post('/notify', { event: 'scan.created' });
   assert.equal(status, 400);
 });
+
+
+test('dispatch does not forward an internal service key', async (t) => {
+  const axios = require('axios');
+  const { dispatch } = require('../src/dispatcher');
+  let calls = 0;
+  t.mock.method(axios, 'post', async (url, payload, options) => {
+    calls++;
+    assert.equal(options.headers['X-Service-Key'], undefined);
+  });
+  const result = await dispatch({ id: 'test', url: 'https://example.com/hook' }, { event: 'scan.created' });
+  assert.equal(result.success, true);
+  assert.equal(calls, 1);
+});
+
+
+test('malformed JSON does not return exception details', async () => {
+  const response = await fetch(`${BASE_URL}/notify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{private-invalid-json',
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: 'Invalid request' });
+});

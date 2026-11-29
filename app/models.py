@@ -35,3 +35,19 @@ class ScanResult(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     owner = relationship("User", back_populates="scans")
+    shares = relationship("ShareToken", back_populates="scan", cascade="all, delete-orphan")
+
+
+class ShareToken(Base):
+    __tablename__ = "share_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)  # sha256 hex
+    scan_id = Column(Integer, ForeignKey("scan_results.id"), nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    expires_at = Column(DateTime, index=True, nullable=False)
+    password_hash = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    revoked_at = Column(DateTime, nullable=True)
+
+    scan = relationship("ScanResult", back_populates="shares")

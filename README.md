@@ -1,217 +1,158 @@
-# Security Automation Engineer — Take-Home Assignment
+# VulnTracker
 
-Welcome. This assignment is designed to reflect the real work of a Lead Security Automation Engineer: extending an existing service, identifying and assessing security risks, remediating them with code, and deploying it securely. There are no trick questions — we are evaluating your depth of knowledge, your judgment under constraints, and your ability to communicate risk.
+A FastAPI service for tracking vulnerability findings, with a small Node notification service. This submission adds shared report links, security fixes, scan reports, a Docker image and a Helm chart.
 
-**Estimated time: 4–6 hours.** We respect your time. If you find yourself going significantly over, scope down rather than rushing.
+## Run locally
 
----
+Use Python **3.11**, Node **20+** and Docker Desktop. Run commands below in PowerShell from the repository root. Stop a running API before updating its virtual environment; Windows can lock `uvicorn.exe`.
 
-## Background
-
-**VulnTracker** is a two-service system for managing vulnerability scan results:
-
-- **`app/`** — Python/FastAPI REST API. Security teams use it to log findings, track remediation, and share reports with stakeholders.
-- **`notify/`** — Node.js/Express notification service. Intended to dispatch webhook events to registered endpoints when scan records are created or updated.
-
-Both services are working but imperfect internal prototypes. Neither has gone through a formal security review. The Python API calls the notification service in the background whenever a scan is created or updated — start both services to see the full flow.
-
----
-
-## Getting Started
-
-**Create your own repository for this assignment.** Do not fork — your solution must be in a fresh repo. You may use the starter code as a base, but your work must be in your own repo.
-
-```bash
-# 1. Clone the assignment repo locally
-git clone https://github.com/cloudtriquetra/asa-assignment.git
-cd asa-assignment
-
-# 2. Point it at your own new GitHub repo (create one first at github.com)
-git remote set-url origin https://github.com/<your-username>/<your-repo>.git
-git push -u origin main
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-From here, work on your own repo and share its URL when you submit.
+The API requires a signing key file. Create a development key outside the repository, once:
 
-**Requirements:** Python 3.11 (exactly — see CI), Node.js 20+, Docker
-
-**Python API (`app/`)**
-
-```bash
-python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-The API must be started from inside the `app/` directory — the modules use bare imports and won't resolve from the repo root:
-
-```bash
+```powershell
+$keyFile = Join-Path $env:USERPROFILE '.vulntracker-jwt-key.txt'
+if (Test-Path $keyFile -PathType Container) {
+    throw "$keyFile is a directory. Choose a different key file path."
+}
+if (!(Test-Path $keyFile -PathType Leaf)) {
+    python -c "import secrets,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(secrets.token_urlsafe(48), encoding='utf-8')" $keyFile
+}
+$env:SECRET_KEY_FILE = $keyFile
 cd app
-uvicorn main:app --reload
+python -m uvicorn main:app --reload
 ```
 
-Available at `http://localhost:8000`. Interactive docs at `http://localhost:8000/docs`.
+The bare Python imports require starting inside `app/`. Open `http://localhost:8000/docs`; `/` has no route. Keep the key private and stable across restarts. Replacing it invalidates existing login tokens.
 
-Run the Python test suite from the **repo root**:
+In a second terminal, from the repository root:
 
-```bash
-pytest tests/ -v
-```
-
-**Notification Service (`notify/`)**
-
-```bash
+```powershell
 cd notify
-npm install
+npm ci
 npm start
 ```
 
-Available at `http://localhost:3001`.
+Notify listens on port 3001. It is still an internal prototype: its unauthenticated webhook routes and unrestricted destinations must not be exposed publicly.
 
-Run the Node.js test suite (stop the notify service first if it is running — the test suite starts its own server on the same port):
+## Try shared reports
 
-```bash
-cd notify
+In Swagger, use **Try it out**:
+
+1. `POST /auth/register`: supply a username, email and password.
+2. `POST /auth/login`: copy `access_token`, click **Authorize**, and paste only the token.
+3. `POST /scans`: create a finding and note its returned `id`.
+4. `POST /scans/{scan_id}/share`: send `{}` for an unprotected link, or `{"password":"report-password"}`.
+5. Open the returned `share_url` without a login token. For a protected link, pass the password in the `password` query field of `GET /share/{token}`.
+
+Links expire after 24 hours. Unknown, expired, revoked or deleted-scan links return 404; a missing/wrong password returns 401. Public results omit `owner_id`. Explicit empty passwords and passwords over 72 UTF-8 bytes are rejected. Multiple links can exist independently for one scan.
+
+The token has 256 bits of random input. Only its SHA-256 digest is stored; optional passwords use bcrypt. Scan deletion removes its share rows so a reused SQLite ID cannot revive an old link. Retrieval also checks the owner and creation time for inconsistent older records.
+
+The optional `DELETE /scans/{scan_id}/share/{share_id}` route revokes a link. It requires its creator's login token. `share_id` is a database identifier, not part of the required creation response; there is no share-management UI/list endpoint in this scope.
+
+`PUBLIC_BASE_URL` defaults to `http://localhost:8000`, the prototype URL permitted by the assignment. Set it for a different port or deployment; request Host headers are not trusted. `ALLOWED_ORIGINS` is an optional comma-separated frontend-origin allowlist. It defaults to no cross-origin access; same-origin Swagger still works.
+
+The required password query parameter can appear in browser history or proxy logs. Application log filtering and response privacy headers reduce exposure but do not remove this risk. Use HTTPS and redact upstream logs.
+
+## Tests
+
+From the root, with the Python environment active:
+
+```powershell
+python -m pytest tests/ -v
+Push-Location notify
+npm ci
 npm test
+Pop-Location
 ```
 
----
+API tests use a separate test database, a temporary signing key and a stub for notification delivery. Node tests start their own server; stop the development notify process or set another `PORT` first. Tests cover ownership, injection, credential logging, token/password storage, expiry boundaries, deletion/ID reuse and revocation. Deprecation warnings remain in some dependencies.
 
-## Your Tasks
+## Docker
 
-### Task 1 — Extend the App _(~1–1.5 hrs)_
+After creating `$keyFile` above, build from the root:
 
-Implement the **"Shared Report Link"** feature:
-
-> As a VulnTracker user, I want to share a specific scan result with an external stakeholder (e.g. a customer or auditor) via a unique link. The link must expire after **24 hours** and must support **optional password protection**.
-
-Add the following endpoints to the app:
-
-| Method | Path                     | Auth          | Description                                                                                                              |
-| ------ | ------------------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `POST` | `/scans/{scan_id}/share` | Bearer token  | Generate a share token for a scan. Accepts optional `password` in the request body. Returns `{ "share_url": "..." }`     |
-| `GET`  | `/share/{token}`         | None (public) | Return the scan data if the token is valid and not expired. If password-protected, require a `password` query parameter. |
-
-Implementation choices are yours. We will read and evaluate the code you write here — including the security properties of your implementation. For the `share_url` value, use the incoming request's host, or hard-code `http://localhost:8000` for the prototype — document whichever you choose.
-
----
-
-### Task 2 — Security Analysis _(~1.5 hrs)_
-
-#### 2a. Run the required scans
-
-You must run **all four** of the following scan categories. Select an appropriate open-source or free-tier tool for each — your tool choices are part of the evaluation.
-
-| Scan type                                      | What it covers                                                                         |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------- |
-| **Static Application Security Testing (SAST)** | Source code — identify insecure coding patterns, injection risks, hardcoded secrets    |
-| **Dependency / SCA vulnerability scan**        | Third-party packages — known CVEs in pinned dependencies                               |
-| **Container image scan**                       | The Docker image you build — OS packages, installed libraries, misconfigurations       |
-| **Infrastructure-as-Code (IaC) security scan** | Your Helm chart or Terraform — misconfigurations, insecure defaults, policy violations. Complete Task 4 first, then run this scan. |
-
-Save the raw JSON output of each tool to the `reports/` directory, named clearly by scan type:
-
-```
-reports/
-├── sast.<tool>.json
-├── sca.<tool>.json
-├── container.<tool>.json
-└── iac.<tool>.json
+```powershell
+$keyFile = Join-Path $env:USERPROFILE '.vulntracker-jwt-key.txt'
+if (!(Test-Path $keyFile -PathType Leaf)) {
+    throw "Create the signing key file using the setup steps above first."
+}
+docker buildx build --load --metadata-file reports/build-metadata.json -t vulntracker:local .
+docker volume create vulntracker-data
+docker run -d --name vulntracker-local -p 127.0.0.1:8001:8000 --mount "type=bind,source=$keyFile,target=/run/secrets/jwt-key,readonly" --mount type=volume,source=vulntracker-data,target=/data -e PUBLIC_BASE_URL=http://localhost:8001 -e NOTIFY_SERVICE_URL=http://host.docker.internal:3001 vulntracker:local
+docker inspect --format '{{.State.Health.Status}}' vulntracker-local
 ```
 
-#### 2b. Prioritised findings
+The health status may initially be `starting`; repeat the inspect command until it is `healthy`, then check the API:
 
-Write a `docs/findings.md` with a table of security findings, sourced from your scans and your own manual review. For each finding:
-
-- Tool and scan type that detected it (or "manual")
-- Severity (your assessment — justify it)
-- Business impact in the context of _this specific application_
-- Whether it is in the starter code or in your new feature
-
-**Do not copy-paste tool output.** We are evaluating your ability to interpret findings and apply business context to prioritisation — not your ability to run a command.
-
----
-
-### Task 3 — Remediate _(~1 hr)_
-
-- Fix **at least 3 critical or high severity findings** in code. Show the changes clearly (they will be visible in your git diff / PR).
-- At least one fix must be in the code you wrote in Task 1.
-- For findings you do not fix, document why in `docs/remediation-plan.md`: what is the residual risk, what effort would remediation require, and what compensating controls (if any) exist?
-
----
-
-### Task 4 — Containerisation and Deployment Artifacts _(~30–45 min)_
-
-#### Dockerfile (mandatory)
-
-Write a production-grade `Dockerfile` for the **Python FastAPI service** (`app/`). It must:
-
-- Use a minimal, pinned base image
-- Run as a non-root user
-- Include a `HEALTHCHECK`
-- Not embed secrets or credentials
-
-The container image must build successfully and the app must be reachable via `docker run`. Include build and run instructions in your README.
-
-#### Infrastructure
-
-Add either a `terraform/` or `helm/` directory (your choice) that could deploy this service to a Kubernetes cluster or cloud environment. Your deployment must:
-
-- Source secrets from a secrets manager (not hardcoded in manifests or env vars)
-- Restrict network ingress to only what is required
-- Define resource limits and security contexts
-
----
-
-### Task 5 — Executive Summary _(~30 min)_
-
-Write `docs/executive-summary.md` as if you are presenting to a CISO who has 5 minutes.
-
-Cover:
-
-1. The overall security posture of the application before and after your work
-2. The top 3 residual risks and the reason they were not fully remediated
-3. Your recommended next steps if this were a real production service
-
-No jargon. No tool names in the first paragraph. Your audience cares about business risk, not CVE numbers.
-
----
-
-## Submission
-
-Push your completed solution to your own GitHub repository and share the URL with us. Your repository must contain:
-
-```
-/
-├── app/                        # extended Python API code
-├── notify/                     # Node.js notification service (no changes required)
-├── Dockerfile                  # mandatory (may cover one or both services)
-├── reports/
-│   ├── sast.<tool>.json
-│   ├── sca.<tool>.json
-│   ├── container.<tool>.json
-│   └── iac.<tool>.json
-├── terraform/  OR  helm/
-├── docs/
-│   ├── findings.md
-│   ├── remediation-plan.md
-│   └── executive-summary.md
-├── tests/                      # updated if you added Python tests
-└── README.md                   # update with Docker build/run instructions
+```powershell
+Invoke-RestMethod http://localhost:8001/health
 ```
 
-CI must pass (green) on your repo before submission.
+Port 8001 avoids the local development API. The image uses a digest-pinned Python 3.11 slim base, applies available OS updates, runs as UID 10001 and includes a health check. Test packages and local databases are excluded from the image. SQLite data persists in the named volume. The health check verifies the API, not webhook delivery.
 
----
+Direct dependencies are pinned, but OS repositories and transitive Python resolution can change. Build metadata identifies the actual image; the build is not claimed to be fully reproducible. Remaining image vulnerabilities are recorded in the findings.
 
-## What We Are Looking For
+## Helm on AWS EKS
 
-We are not grading on volume. We are grading on judgment.
+The chart deploys the Python API only. Prerequisites:
 
-- **Security depth**: Did you find the real issues? Did you prioritise them correctly for this application?
-- **Implementation security**: Does your new feature introduce, or avoid, new vulnerabilities?
-- **Remediation quality**: Are your fixes correct and complete? Are your deferral reasons honest?
-- **Deployment security**: Does your container and infrastructure configuration reflect real-world security practices?
-- **Communication**: Would a non-technical executive understand your summary?
+- A cluster with a default storage class and a NetworkPolicy-capable CNI.
+- External Secrets Operator with `external-secrets.io/v1` CRDs.
+- An existing AWS Secrets Manager secret whose entire value is a random signing key of at least 32 bytes.
+- An IAM role allowing `secretsmanager:GetSecretValue` for only that secret ARN, and `kms:Decrypt` if its key requires it. EKS OIDC trust must restrict audience to `sts.amazonaws.com` and subject to `system:serviceaccount:<namespace>:vulntracker-secret-reader` for the release name below.
 
-Good luck. If anything in the brief is ambiguous, document your assumption and proceed.
+For local lint/render checks after the Docker build, install Helm 3 or use the pinned Helm container commands in `.github/workflows/ci.yml`. These native CLI examples require Helm 3:
+
+```powershell
+$imageDigest = (Get-Content reports/build-metadata.json -Raw | ConvertFrom-Json).'containerimage.digest'
+helm lint ./helm --set "image.digest=$imageDigest" --set aws.roleArn=arn:aws:iam::123456789012:role/vulntracker-secret-reader
+helm template vulntracker ./helm --namespace vulntracker --set "image.digest=$imageDigest" --set aws.roleArn=arn:aws:iam::123456789012:role/vulntracker-secret-reader
+```
+
+The account ID above is a placeholder for validation, not a working role. For a real installation, publish the image and use your registry digest and infrastructure values:
+
+```powershell
+helm upgrade --install vulntracker ./helm --namespace vulntracker --create-namespace --set image.repository=YOUR_REGISTRY/vulntracker --set image.digest=YOUR_PUBLISHED_SHA256_DIGEST --set publicBaseUrl=YOUR_PUBLIC_HTTPS_BASE_URL --set aws.region=us-east-1 --set aws.roleArn=YOUR_IAM_ROLE_ARN --set aws.secretName=vulntracker/jwt-key
+```
+
+The chart creates an internal Service, not public ingress or TLS. Set the network peer values to match an existing HTTPS ingress controller. DNS rules assume CoreDNS's `k8s-app=kube-dns` label in `kube-system`. Notify, if used, must be separately deployed in the same namespace as service `vulntracker-notify:3001`, with pods labeled `app=vulntracker-notify`.
+
+The operator copies the AWS value into a Kubernetes Secret, mounted read-only by the API. Restrict Kubernetes RBAC and enable encryption at rest. Restart the API after key rotation. The API itself receives no AWS credentials or Kubernetes API token.
+
+There is one SQLite replica with Recreate updates, so updates have downtime. The PVC is retained on Helm uninstall to avoid accidental data loss; backups and restore testing remain operational work. Cloud IAM, secret retrieval, TLS and network enforcement have not been tested on a live cluster.
+
+## Security reports and CI
+
+Baseline reports keep their original filenames. The latest evidence is:
+
+- `reports/sast.semgrep.final.json`
+- `reports/sca.pip-audit.final.json`
+- `reports/sca.npm-audit.final.json`
+- `reports/container.trivy.final.json` for image package vulnerabilities
+- `reports/container.trivy-config.final.json` for Dockerfile misconfigurations
+- `reports/iac.checkov.final.json` and `reports/iac.rendered.final.yaml`
+- `reports/build-metadata.json` for the image identity
+
+`.github/workflows/ci.yml` contains the exact commands and pinned scanner versions. It runs Python 3.11/Node 20 tests and all four scan categories, and uploads reports even on failure. It rejects Semgrep ERROR findings/scan errors, any pip-audit advisory, high/critical npm findings, critical image package vulnerabilities and failed/empty IaC scans. Dockerfile configuration results are uploaded for review, and CI fails if no Dockerfile checks run. The critical-rated DS031 configuration alert is a false positive on the `SECRET_KEY_FILE` path, not an embedded key; see `docs/findings.md`. High package findings remain visible; there are no advisory ignores or skipped Checkov checks.
+
+Read `docs/findings.md`, `docs/remediation-plan.md` and `docs/executive-summary.md` for results, deferred risks and the CISO summary. Local checks do not establish hosted CI success: an authorized push and a green GitHub Actions run are still required before submission.
+
+## Assignment coverage
+
+| Requirement | Implementation / evidence |
+|---|---|
+| Task 1: shared report links | Authenticated creation, public retrieval, optional password and 24-hour expiry in `app/main.py`; schema in `app/models.py`; regression tests in `tests/test_api.py` |
+| Task 2: four scan categories and prioritized findings | Raw baseline, intermediate and final JSON in `reports/`; assessment, severity, business impact and starter/new-code classification in `docs/findings.md` |
+| Task 3: at least three high/critical fixes, including new feature code | Injection, cross-user reads and password logging fixed; Task 1 scan-ID reuse bug also fixed (F16). Deferred risks, effort and controls are in `docs/remediation-plan.md` |
+| Task 4: image and infrastructure | Pinned non-root Dockerfile with health check; Helm chart with AWS-backed secrets, restricted networking, limits and security contexts; local validation only |
+| Task 5: CISO summary | Before/after posture, three residual risks and next steps in `docs/executive-summary.md` |
+
+Local verification: 43 Python tests passed on Linux Python 3.11 and Windows Python 3.13; 10 Node tests passed on Linux Node 20. Dependency audits are clean; image high-rated package findings remain documented. Local checks are not production approval.
+
+Before submitting, use your own fresh repository (not a fork of the starter), commit and push the included deliverables, confirm every required GitHub Actions job is green, and share your repository URL. No live AWS deployment is claimed.

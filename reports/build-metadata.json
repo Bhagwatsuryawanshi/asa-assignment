@@ -1,0 +1,58 @@
+{
+  "buildx.build.provenance": {
+    "builder": {
+      "id": ""
+    },
+    "buildType": "https://mobyproject.org/buildkit@v1",
+    "materials": [
+      {
+        "uri": "pkg:docker/python@3.11.18-slim-trixie?digest=sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34\u0026platform=linux%2Famd64",
+        "digest": {
+          "sha256": "7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
+        }
+      }
+    ],
+    "invocation": {
+      "configSource": {
+        "entryPoint": "Dockerfile"
+      },
+      "parameters": {
+        "frontend": "dockerfile.v0",
+        "locals": [
+          {
+            "name": "context"
+          },
+          {
+            "name": "dockerfile"
+          }
+        ],
+        "root": {
+          "configSource": {
+            "path": "Dockerfile"
+          },
+          "request": {
+            "args": {
+              "vcs:localdir:context": ".",
+              "vcs:localdir:dockerfile": ".",
+              "vcs:revision": "711e06494058c827b098ec1f85dd63de5d967d2a",
+              "vcs:source": "https://github.com/Bhagwatsuryawanshi/asa-assignment.git"
+            }
+          }
+        },
+        "compatibilityVersion": 30
+      },
+      "environment": {
+        "dockerfileVersion": "1.28.0",
+        "platform": "linux/amd64"
+      }
+    }
+  },
+  "buildx.build.ref": "desktop-linux/desktop-linux/t4tl9tjb3a2izfc2s9tjs8yyr",
+  "containerimage.descriptor": {
+    "mediaType": "application/vnd.oci.image.index.v1+json",
+    "digest": "sha256:f81c05e73b826945db541de5474fa7406df07c5bf10a9f23ed785b3872992b52",
+    "size": 856
+  },
+  "containerimage.digest": "sha256:f81c05e73b826945db541de5474fa7406df07c5bf10a9f23ed785b3872992b52",
+  "image.name": "docker.io/library/vulntracker:local"
+}

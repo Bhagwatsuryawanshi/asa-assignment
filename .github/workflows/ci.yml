@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["**"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -36,7 +39,7 @@ jobs:
           node-version: "20"
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
         working-directory: notify
 
       - name: Run tests
@@ -63,3 +66,124 @@ jobs:
   # iac-scan:
   #   Scan the Helm chart or Terraform configuration for security misconfigurations
   #   Upload JSON report as a build artifact named iac.<tool>.json
+
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan source
+        run: |
+          docker run --rm -v "$PWD:/src" semgrep/semgrep@sha256:6e1b04340e60e910fbb4ddbf3c857ab0918f064417ad5ac530014ccb3cf8c8f1 semgrep scan --strict --config p/default --json --output /src/reports/sast.semgrep.ci.json /src/app /src/notify/src
+      - name: Reject error-level findings
+        run: |
+          python -c "import json,sys; d=json.load(open('reports/sast.semgrep.ci.json')); sys.exit(bool(d['errors']) or any(r['extra']['severity']=='ERROR' for r in d['results']))"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sast.semgrep.json
+          path: reports/sast.semgrep.ci.json
+          if-no-files-found: error
+
+  sca-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pip-audit==2.10.1
+      - name: Audit Python dependencies
+        run: pip-audit -r requirements.txt -f json -o reports/sca.pip-audit.ci.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sca.pip-audit.json
+          path: reports/sca.pip-audit.ci.json
+          if-no-files-found: error
+
+  sca-node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+        working-directory: notify
+      - name: Audit Node dependencies
+        working-directory: notify
+        run: npm audit --audit-level=high --json > ../reports/sca.npm-audit.ci.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sca.npm-audit.json
+          path: reports/sca.npm-audit.ci.json
+          if-no-files-found: error
+
+  container-scan:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker buildx build --load --metadata-file reports/build-metadata.ci.json -t vulntracker:ci .
+      - name: Read image digest
+        id: image
+        run: |
+          python -c "import json,os; d=json.load(open('reports/build-metadata.ci.json')); open(os.environ['GITHUB_OUTPUT'],'a').write('digest='+d['containerimage.digest']+'\n')"
+      - name: Smoke test image
+        run: |
+          docker run -d --name vulntracker-ci --read-only --tmpfs /data:uid=10001,gid=10001 --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -e SECRET_KEY_FILE=/tmp/jwt-key -p 127.0.0.1:18001:8000 --entrypoint /bin/sh vulntracker:ci -c 'python -c "import pathlib,secrets; pathlib.Path(\"/tmp/jwt-key\").write_text(secrets.token_urlsafe(48))" && exec uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log'
+          for attempt in $(seq 1 30); do
+            echo "Waiting for API (attempt $attempt)"
+            if curl --fail --silent http://127.0.0.1:18001/health; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Scan image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/reports:/reports" aquasec/trivy:0.58.2 image --timeout 20m --quiet --scanners vuln --format json --output /reports/container.trivy.ci.json vulntracker:ci
+      - name: Scan image build configuration
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/reports:/reports" aquasec/trivy:0.58.2 config --timeout 10m --misconfig-scanners dockerfile --include-non-failures --format json --output /reports/container.trivy-config.ci.json /src/Dockerfile
+          python -c "import json; d=json.load(open('reports/container.trivy-config.ci.json')); assert sum(r.get('MisconfSummary',{}).get('Successes',0)+r.get('MisconfSummary',{}).get('Failures',0) for r in d.get('Results',[])) > 0, 'No Dockerfile checks ran'"
+      - name: Reject critical image vulnerabilities
+        run: |
+          python -c "import json,sys; d=json.load(open('reports/container.trivy.ci.json')); assert d.get('Results'), 'Image scan returned no results'; sys.exit(any(v['Severity']=='CRITICAL' for r in d.get('Results',[]) for v in r.get('Vulnerabilities',[])))"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container.trivy.json
+          path: |
+            reports/container.trivy.ci.json
+            reports/container.trivy-config.ci.json
+            reports/build-metadata.ci.json
+          if-no-files-found: error
+      - name: Stop smoke-test container
+        if: always()
+        run: docker stop vulntracker-ci
+
+  iac-scan:
+    needs: container-scan
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_DIGEST: ${{ needs.container-scan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint and render Helm
+        run: |
+          docker run --rm -v "$PWD:/src" alpine/helm:3.16.4 lint /src/helm --set image.digest="$IMAGE_DIGEST" --set aws.roleArn=arn:aws:iam::123456789012:role/vulntracker-secret-reader
+          docker run --rm -v "$PWD:/src" alpine/helm:3.16.4 template vulntracker /src/helm --namespace vulntracker --set image.digest="$IMAGE_DIGEST" --set aws.roleArn=arn:aws:iam::123456789012:role/vulntracker-secret-reader > reports/iac.rendered.ci.yaml
+      - name: Check rendered Kubernetes configuration
+        run: |
+          docker run --rm -v "$PWD:/src:ro" bridgecrew/checkov:3.2.334 -f /src/reports/iac.rendered.ci.yaml --framework kubernetes --output json > reports/iac.checkov.ci.json
+          python -c "import json; d=json.load(open('reports/iac.checkov.ci.json')); assert d['summary']['resource_count'] > 0 and d['summary']['parsing_errors'] == 0, 'Incomplete IaC scan'"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iac.checkov.json
+          path: |
+            reports/iac.checkov.ci.json
+            reports/iac.rendered.ci.yaml
+          if-no-files-found: error

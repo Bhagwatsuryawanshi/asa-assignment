@@ -75,8 +75,9 @@ app.get('/health', (req, res) => {
 
 // Global error handler
 app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(500).json({ error: err.message, stack: err.stack });
+  console.error('Notification request failed');
+  const status = err.status === 400 ? 400 : 500;
+  res.status(status).json({ error: status === 400 ? 'Invalid request' : 'Internal server error' });
 });
 
 

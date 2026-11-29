@@ -1,0 +1,206 @@
+---
+# Source: vulntracker/templates/networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: vulntracker
+  name: vulntracker
+spec:
+  podSelector:
+    matchLabels:
+      app: vulntracker
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "ingress-nginx"
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: "ingress-nginx"
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: "vulntracker-notify"
+      ports:
+        - protocol: TCP
+          port: 3001
+---
+# Source: vulntracker/templates/secrets.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: vulntracker
+  name: vulntracker-secret-reader
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/vulntracker-secret-reader"
+automountServiceAccountToken: false
+---
+# Source: vulntracker/templates/storage.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: vulntracker
+  name: vulntracker-data
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Source: vulntracker/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: vulntracker
+  name: vulntracker
+spec:
+  type: ClusterIP
+  selector:
+    app: vulntracker
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+# Source: vulntracker/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: vulntracker
+  name: vulntracker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vulntracker
+  template:
+    metadata:
+      labels:
+        app: vulntracker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: "vulntracker@sha256:f81c05e73b826945db541de5474fa7406df07c5bf10a9f23ed785b3872992b52"
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PUBLIC_BASE_URL
+              value: "http://localhost:8000"
+            - name: SECRET_KEY_FILE
+              value: /run/secrets/jwt-key
+            - name: DATABASE_URL
+              value: sqlite:////data/vulntracker.db
+            - name: NOTIFY_SERVICE_URL
+              value: http://vulntracker-notify:3001
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            limits:
+              cpu: 500m
+              memory: 256Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            failureThreshold: 12
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: jwt-key
+              mountPath: /run/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vulntracker-data
+        - name: jwt-key
+          secret:
+            secretName: vulntracker-jwt
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+# Source: vulntracker/templates/secrets.yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  namespace: vulntracker
+  name: vulntracker-jwt
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: vulntracker-aws
+    kind: SecretStore
+  target:
+    name: vulntracker-jwt
+    creationPolicy: Owner
+  data:
+    - secretKey: jwt-key
+      remoteRef:
+        key: "vulntracker/jwt-key"
+---
+# Source: vulntracker/templates/secrets.yaml
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  namespace: vulntracker
+  name: vulntracker-aws
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: "us-east-1"
+      auth:
+        jwt:
+          serviceAccountRef:
+            name: vulntracker-secret-reader

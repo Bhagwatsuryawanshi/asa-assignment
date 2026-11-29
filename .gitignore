@@ -7,6 +7,9 @@ __pycache__/
 dist/
 build/
 .venv/
+.venv-verify/
+reports/results_json.json
+reports/iac.checkov.json/
 venv/
 env/
 *.db
@@ -20,3 +23,9 @@ env/
 htmlcov/
 node_modules/
 .claude/
+/.idea/
+/.vscode/
+/.devin/
+/docs/CHANGES.md
+/reports/*.ci.json
+/reports/iac.rendered.ci.yaml
